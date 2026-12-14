@@ -1,12 +1,16 @@
+# Ubuntu 22.04 (Python 3.10) + ROS 2 Humble compatible dependencies
+# numpy must remain <2 for ros-humble-cv-bridge compatibility
 numpy==1.26.4
 opencv-python==4.9.0.80
 onnx==1.21.0
-onnxruntime==1.26.0
+onnxruntime==1.23.2
 insightface==1.0.1
 requests==2.34.2
 PyYAML==6.0.3
-scipy==1.17.1
-scikit-image==0.26.0
+scipy==1.15.3
+scikit-image==0.25.2
 pillow==12.2.0
 tqdm==4.67.3
-networkx==3.6.1
+networkx==3.4.2
+psutil==5.9.0
+pyserial==3.5

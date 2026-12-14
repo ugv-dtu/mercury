@@ -1,10 +1,9 @@
 from launch import LaunchDescription
 from launch_ros.actions import Node
-from launch.actions import ExecuteProcess, TimerAction
+from launch.actions import ExecuteProcess, TimerAction, SetEnvironmentVariable
 from ament_index_python.packages import get_package_share_directory
 import os
-import xacro
-from launch.actions import ExecuteProcess, TimerAction, SetEnvironmentVariable
+import shutil
 
 def generate_launch_description():
 
@@ -30,23 +29,47 @@ def generate_launch_description():
             f'file://{images_dir}/photo{i}.jpg'
         )
 
+    is_ign = bool(shutil.which('ign'))
+    if is_ign:
+        for gz_plg, ign_plg in [
+            ('gz-sim-physics-system', 'ignition-gazebo-physics-system'),
+            ('gz::sim::systems::Physics', 'ignition::gazebo::systems::Physics'),
+            ('gz-sim-user-commands-system', 'ignition-gazebo-user-commands-system'),
+            ('gz::sim::systems::UserCommands', 'ignition::gazebo::systems::UserCommands'),
+            ('gz-sim-scene-broadcaster-system', 'ignition-gazebo-scene-broadcaster-system'),
+            ('gz::sim::systems::SceneBroadcaster', 'ignition::gazebo::systems::SceneBroadcaster'),
+            ('gz-sim-contact-system', 'ignition-gazebo-contact-system'),
+            ('gz::sim::systems::Contact', 'ignition::gazebo::systems::Contact'),
+            ('gz-sim-navsat-system', 'ignition-gazebo-navsat-system'),
+            ('gz::sim::systems::NavSat', 'ignition::gazebo::systems::NavSat'),
+            ('gz-sim-imu-system', 'ignition-gazebo-imu-system'),
+            ('gz::sim::systems::Imu', 'ignition::gazebo::systems::Imu'),
+            ('gz-sim-sensors-system', 'ignition-gazebo-sensors-system'),
+            ('gz::sim::systems::Sensors', 'ignition::gazebo::systems::Sensors'),
+        ]:
+            world_content = world_content.replace(gz_plg, ign_plg)
+
     import tempfile
     tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.sdf', delete=False)
     tmp.write(world_content)
     tmp.flush()
     world_file = tmp.name
 
+    models_path = os.path.join(pkg_sim, 'models') + ':' + os.path.join(pkg_sim, 'models', 'images')
+    sim_cmd = ['ign', 'gazebo', '-r', world_file] if is_ign else ['gz', 'sim', '-r', world_file]
+
     return LaunchDescription([
 
         SetEnvironmentVariable('GZ_IP', '127.0.0.1'),
+        SetEnvironmentVariable('IGN_IP', '127.0.0.1'),
 
-        SetEnvironmentVariable(
-            'GZ_SIM_RESOURCE_PATH',
-            os.path.join(pkg_sim, 'models') + ':' + os.path.join(pkg_sim, 'models', 'images'),
+        SetEnvironmentVariable('GZ_SIM_RESOURCE_PATH', models_path),
+        SetEnvironmentVariable('IGN_GAZEBO_RESOURCE_PATH', models_path),
+        SetEnvironmentVariable('GZ_SIM_SYSTEM_PLUGIN_PATH', '/opt/ros/humble/lib'),
+        SetEnvironmentVariable('IGN_GAZEBO_SYSTEM_PLUGIN_PATH', '/opt/ros/humble/lib'),
 
-        ),
         ExecuteProcess(
-            cmd=['gz', 'sim', '-r', world_file],
+            cmd=sim_cmd,
             output='screen'
         ),
 
@@ -76,11 +99,7 @@ def generate_launch_description():
                 Node(
                     package='controller_manager',
                     executable='spawner',
-                    arguments=[
-                        'diff_drive_controller',
-                        '--controller-ros-args',
-                        '--ros-args --remap /diff_drive_controller/cmd_vel:=/cmd_vel_stamped'
-                    ],
+                    arguments=['diff_drive_controller'],
                     parameters=[{'use_sim_time': True}],
                     output='screen'
                 ),
