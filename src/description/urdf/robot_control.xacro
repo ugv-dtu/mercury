@@ -2,20 +2,31 @@
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro">
 
 <xacro:macro name="control">
-  <ros2_control name="DiffDriveSystem" type="system">
+  <ros2_control name="SkidSteerSystem" type="system">
   <hardware>
     <plugin>gz_ros2_control/GazeboSimSystem</plugin>
   </hardware>
 
-  <!-- Left drive wheel -->
-  <joint name="left_wheel_joint">
+  <!-- Wheels -->
+  <joint name="front_left_wheel_joint">
     <command_interface name="velocity"/>
     <state_interface name="position"/>
     <state_interface name="velocity"/>
   </joint>
 
-  <!-- Right drive wheel -->
-  <joint name="right_wheel_joint">
+  <joint name="rear_left_wheel_joint">
+    <command_interface name="velocity"/>
+    <state_interface name="position"/>
+    <state_interface name="velocity"/>
+  </joint>
+
+  <joint name="front_right_wheel_joint">
+    <command_interface name="velocity"/>
+    <state_interface name="position"/>
+    <state_interface name="velocity"/>
+  </joint>
+
+  <joint name="rear_right_wheel_joint">
     <command_interface name="velocity"/>
     <state_interface name="position"/>
     <state_interface name="velocity"/>
