@@ -29,7 +29,6 @@ setup(
             'health = watchdog_monitor.health:main',
             'waypoints = watchdog_monitor.waypoints:main',
             'dashboard = watchdog_monitor.dashboard:main',
-            'telemetry_window = watchdog_monitor.telemetry_window:main',
         ],
     },
 )

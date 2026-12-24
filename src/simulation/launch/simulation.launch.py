@@ -78,6 +78,8 @@ def generate_launch_description():
                     executable='spawner',
                     arguments=[
                         'diff_drive_controller',
+                        '--controller-ros-args',
+                        '--ros-args --remap /diff_drive_controller/cmd_vel:=/cmd_vel_stamped'
                     ],
                     parameters=[{'use_sim_time': True}],
                     output='screen'
@@ -115,7 +117,6 @@ def generate_launch_description():
             executable='twist_to_stamped',
             name='twist_to_stamped',
             parameters=[{'use_sim_time': True}],
-            remappings=[('/cmd_vel_stamped', '/diff_drive_controller/cmd_vel')],
             output='screen'
         ),
     ])
