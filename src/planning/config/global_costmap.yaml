@@ -25,12 +25,13 @@ global_costmap:
       origin_x:  -75.0
       origin_y:  -75.0
 
-      footprint: "[[0.25, 0.20], [0.25, -0.20], [-0.25, -0.20], [-0.25, 0.20]]"
-      footprint_padding: 0.02
+      # Bot is 0.68m (L) x 0.70m (W) -> half-extents ±0.34m (x), ±0.35m (y)
+      # Inscribed radius ≈ 0.37m, circumscribed radius ≈ 0.53m (with 0.03m padding -> 0.74m x 0.76m envelope).
+      footprint: "[[0.34, 0.35], [0.34, -0.35], [-0.34, -0.35], [-0.34, 0.35]]"
+      footprint_padding: 0.03
 
       plugins:
         - lane_layer
-        - pothole_layer
         - obstacle_layer
         - inflation_layer
 
@@ -47,7 +48,7 @@ global_costmap:
       # Published by pothole_costmap_node at 700×700 @ 0.10m.
       pothole_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
-        enabled: True
+        enabled: False
         map_topic: /perception/pothole_costmap
         map_subscribe_transient_local: True
         subscribe_to_updates: True
@@ -59,11 +60,11 @@ global_costmap:
         observation_sources: scan
         scan:
           topic: /scan
-          sensor_frame: lidar_link
+          sensor_frame: laser_link
           data_type: LaserScan
           max_obstacle_height: 2.0
           min_obstacle_height: 0.05
-          obstacle_min_range: 0.2
+          obstacle_min_range: 0.50      # Detect front obstacles closer to bumper while skipping immediate mast/chassis hits
           obstacle_max_range: 8.0
           clearing: True
           marking: True
@@ -73,5 +74,5 @@ global_costmap:
 
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        inflation_radius: 0.6
-        cost_scaling_factor: 0.5 #0.5
+        inflation_radius: 0.60          # 0.53m corner radius + ~0.07m soft buffer
+        cost_scaling_factor: 2.2        # Push away earlier across the 0.95m inflation band

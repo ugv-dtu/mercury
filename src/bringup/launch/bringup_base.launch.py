@@ -4,6 +4,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.substitutions import FindPackageShare
 from launch.substitutions import PathJoinSubstitution, LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -12,6 +13,28 @@ def generate_launch_description():
         'xacro_file',
         description='Path to the xacro file'
     )
+
+    declare_use_sim_time_arg = DeclareLaunchArgument(
+        'use_sim_time',
+        default_value='false',
+        description='Use simulation (Gazebo) clock if true'
+    )
+
+    declare_localization_launch_arg = DeclareLaunchArgument(
+        'localization_launch',
+        default_value='localization.launch.py',
+        description='Localization launch file to include'
+    )
+
+    declare_camera_hfov_arg = DeclareLaunchArgument(
+        'camera_hfov',
+        default_value='1.047',
+        description='Camera horizontal FOV in radians'
+    )
+
+    use_sim_time = LaunchConfiguration('use_sim_time')
+    localization_launch = LaunchConfiguration('localization_launch')
+    camera_hfov = LaunchConfiguration('camera_hfov')
 
     description = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -22,7 +45,8 @@ def generate_launch_description():
             ])
         ),
         launch_arguments={
-            'xacro_file': LaunchConfiguration('xacro_file')
+            'xacro_file':    LaunchConfiguration('xacro_file'),
+            'use_sim_time':  use_sim_time,
         }.items()
     )
 
@@ -31,9 +55,10 @@ def generate_launch_description():
             PathJoinSubstitution([
                 FindPackageShare('localization'),
                 'launch',
-                'localization.launch.py'
+                localization_launch
             ])
-        )
+        ),
+        launch_arguments={'use_sim_time': use_sim_time}.items()
     )
 
     planning = IncludeLaunchDescription(
@@ -43,7 +68,8 @@ def generate_launch_description():
                 'launch',
                 'planning.launch.py'
             ])
-        )
+        ),
+        launch_arguments={'use_sim_time': use_sim_time}.items()
     )
 
     perception = IncludeLaunchDescription(
@@ -53,7 +79,11 @@ def generate_launch_description():
                 'launch',
                 'perception.launch.py'
             ])
-        )
+        ),
+        launch_arguments={
+            'use_sim_time': use_sim_time,
+            'camera_hfov':  camera_hfov,
+        }.items()
     )
 
     lane_bev_carrot_node = Node(
@@ -62,21 +92,25 @@ def generate_launch_description():
         name='lane_bev_carrot',
         output='screen',
         parameters=[{
-            'use_sim_time':          True,
-            'carrot_dist_m':         4.8,
-            'goal_tolerance':        0.5,
-            'publish_rate':          2.0,
-            'camera_hfov':           1.047,
+            'use_sim_time':          use_sim_time,
+            'carrot_dist_m':         1.6,
+            'goal_tolerance':        0.35,
+            'publish_rate':          8.0,
+            'allow_standalone_nn':   False,
+            'mask_stale_sec':        1.5,
+            'camera_hfov':           ParameterValue(camera_hfov, value_type=float),
             'image_width':           640,
             'image_height':          480,
             'min_proj_m':            0.3,
-            'max_proj_m':            6.0,
-            'n_bev_samples':         50,
-            'fit_cache_sec':         1.0,
-            'no_carrot_stop_streak': 3,
-            'safe_cost_max': 50,
-            'safety_radius':         0.6,
-            'max_carrot_dist_m': 6.0,
+            'max_proj_m':            5.0,
+            'min_carrot_dist_m':     2.0,
+            'max_carrot_dist_m':     3.5,
+            'safe_cost_max':         50,
+            'obstacle_min_range':    0.50,
+            'safety_radius':         0.55,
+            'show_window':           True,
+            'show_debug':            True,
+            'publish_without_goal':  False,
         }]
     )
 
@@ -84,7 +118,7 @@ def generate_launch_description():
         package='rviz2',
         executable='rviz2',
         name='rviz2',
-        parameters=[{'use_sim_time': True}],
+        parameters=[{'use_sim_time': use_sim_time}],
         arguments=['-d', PathJoinSubstitution([
             FindPackageShare('bringup'),
             'config',
@@ -95,10 +129,13 @@ def generate_launch_description():
 
     return LaunchDescription([
         declare_xacro_file_arg,
+        declare_use_sim_time_arg,
+        declare_localization_launch_arg,
+        declare_camera_hfov_arg,
         description,
         localization,
         planning,
         perception,
-        lane_bev_carrot_node,   
+        lane_bev_carrot_node,
         rviz_node,
     ])
