@@ -168,6 +168,13 @@ class LaneMemoryConfig:
     slowdown_sigma_m: float = 0.09
     min_speed_limit_pct: float = 20.0
     max_blind_stop_dist_m: float = 4.0
+    # Paper lifetime rule (policies influence_life, confidence_life): T = t_min + (t_max - t_min) * I * c
+    life_t_min_sec: float = 1.0
+    life_t_max_sec: float = 30.0
+    life_influence_ref: float = 0.2  # 75th percentile over reachable lane groups, offline influence check
+    life_influence_hold_sec: float = 1.0
+    # Policies evidence_life, evidence_influence_life: seconds of memory earned per second the lane was seen
+    life_evidence_gain: float = 8.0
 
 
 @dataclass
@@ -187,6 +194,10 @@ class SegmentState:
     influence_future: float = 0.0
     keep_value: float = 0.0
     hit_count: int = 1
+    influence_peak: float = 0.0
+    influence_peak_sec: float = -math.inf
+    influence_sec: float = -math.inf
+    seen_sec: float = 0.0
 
     @property
     def midpoint(self) -> Tuple[float, float]:
@@ -307,6 +318,9 @@ class LaneMemoryCore:
                 if ov >= 0.5 * min(seg_len, s_len):
                     to_delete.append(sid)
         for sid in to_delete:
+            # The new segment is the same line seen again, so it inherits how long the line was watched.
+            keep = self._segments[exclude_id]
+            keep.seen_sec = max(keep.seen_sec, self._segments[sid].seen_sec)
             del self._segments[sid]
 
     def update_observations(
@@ -339,6 +353,7 @@ class LaneMemoryCore:
                     match.confidence = conf
                     match.distance_since_seen_m = 0.0
                     match.sigma_m = self.cfg.sigma_0
+                    match.seen_sec += min(0.5, max(0.0, float(now_sec) - match.last_seen_sec))
                     match.last_seen_sec = float(now_sec)
                     match.hit_count += 1
                     match.log_odds = max(
@@ -422,15 +437,35 @@ class LaneMemoryCore:
 
         self.prune(now_sec)
 
-    def update_influence(self, inf_now: Dict[int, float], inf_future: Dict[int, float]) -> None:
+    def lifetime_sec(self, seg: SegmentState, now_sec: float) -> float:
+        """Time a lane stays after it was last seen. Unknown or old influence counts as full influence."""
+        cfg = self.cfg
+        scaled = 1.0
+        if cfg.policy in ('influence_life', 'evidence_influence_life') and (now_sec - seg.influence_sec) <= cfg.life_influence_hold_sec:
+            scaled = min(1.0, seg.influence_peak / max(1e-9, cfg.life_influence_ref))
+        if cfg.policy in ('evidence_life', 'evidence_influence_life'):
+            span = cfg.life_t_max_sec - cfg.life_t_min_sec
+            return cfg.life_t_min_sec + scaled * min(span, cfg.life_evidence_gain * seg.seen_sec)
+        return cfg.life_t_min_sec + (cfg.life_t_max_sec - cfg.life_t_min_sec) * scaled * seg.existence_prob
+
+    def update_influence(self, inf_now: Dict[int, float], inf_future: Dict[int, float],
+                         now_sec: Optional[float] = None) -> None:
         for sid, seg in self._segments.items():
+            if now_sec is not None and sid in inf_now:
+                # Highest influence over the last hold window, so the lifetime does not flicker.
+                value = max(0.0, float(inf_now[sid]), float(inf_future.get(sid, 0.0)))
+                if (value >= seg.influence_peak
+                        or (now_sec - seg.influence_peak_sec) > self.cfg.life_influence_hold_sec):
+                    seg.influence_peak = value
+                    seg.influence_peak_sec = float(now_sec)
+                seg.influence_sec = float(now_sec)
             if sid in inf_now:
                 seg.influence_now = max(0.0, float(inf_now[sid]))
             if sid in inf_future:
                 seg.influence_future = max(0.0, float(inf_future[sid]))
             d_eff = (
                 max(seg.influence_now, seg.influence_future)
-                if self.cfg.policy == 'prob_kl_future'
+                if self.cfg.policy in ('prob_kl_future', 'influence_life', 'evidence_influence_life')
                 else seg.influence_now
             )
             seg.keep_value = seg.existence_prob * d_eff
@@ -502,7 +537,9 @@ class LaneMemoryCore:
             dead = [
                 sid for sid, s in self._segments.items()
                 if (s.existence_prob < self.cfg.min_existence_prob
-                    or s.distance_since_seen_m > self.cfg.max_travel_dist_m)
+                    or s.distance_since_seen_m > self.cfg.max_travel_dist_m
+                    or (pol in ('influence_life', 'confidence_life', 'evidence_life', 'evidence_influence_life')
+                        and (now_sec - s.last_seen_sec) > self.lifetime_sec(s, now_sec)))
             ]
         for sid in dead:
             del self._segments[sid]
@@ -541,12 +578,12 @@ class LaneMemoryCore:
             if diff_n > 0:
                 self.dfut_vs_noinf_events += 1
 
-            if pol in ('prob_kl_now', 'prob_kl_future'):
+            if pol in ('prob_kl_now', 'prob_kl_future', 'influence_life', 'evidence_influence_life'):
                 ordered = sorted(
                     segs_list,
                     key=lambda s: (1 if self._is_nearby(s) else 0, s.keep_value, s.last_seen_sec),
                 )
-            elif pol == 'prob_no_influence':
+            elif pol in ('prob_no_influence', 'confidence_life', 'evidence_life'):
                 ordered = ord_noinf
             else:
                 ordered = sorted(

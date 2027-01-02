@@ -44,6 +44,8 @@ class LaneFaultNode(Node):
         self.declare_parameter('custom_occlude_start_x', 0.0)
         self.declare_parameter('custom_occlude_len_m', 0.0)
         self.declare_parameter('custom_clutter_count', 0)
+        self.declare_parameter('custom_ghost_x', 0.0)
+        self.declare_parameter('custom_ghost_frames', 3)
 
         self._scenario = str(self.get_parameter('scenario').value).upper()
         self._seed = int(self.get_parameter('seed').value)
@@ -52,6 +54,8 @@ class LaneFaultNode(Node):
         self._custom_occ_start = float(self.get_parameter('custom_occlude_start_x').value)
         self._custom_occ_len = float(self.get_parameter('custom_occlude_len_m').value)
         self._custom_clutter = int(self.get_parameter('custom_clutter_count').value)
+        self._custom_ghost_x = float(self.get_parameter('custom_ghost_x').value)
+        self._custom_ghost_frames = int(self.get_parameter('custom_ghost_frames').value)
 
         self._rng = random.Random(self._seed)
         self._np_rng = np.random.default_rng(self._seed)
@@ -129,6 +133,10 @@ class LaneFaultNode(Node):
                 self._custom_occ_len = float(p.value)
             elif p.name == 'custom_clutter_count':
                 self._custom_clutter = int(p.value)
+            elif p.name == 'custom_ghost_x':
+                self._custom_ghost_x = float(p.value)
+            elif p.name == 'custom_ghost_frames':
+                self._custom_ghost_frames = int(p.value)
         self._reset_state()
         return SetParametersResult(successful=True)
 
@@ -260,6 +268,22 @@ class LaneFaultNode(Node):
                 fake.source = OBSERVED
                 fake.start = Point(x=float(fx), y=float(y0), z=0.0)
                 fake.end = Point(x=float(fx), y=float(y0 + 0.65), z=0.0)
+                fake.confidence = 0.65
+                out.segments.append(fake)
+
+        # Ghost: a false line across the right side, seen in the first 3 frames after the area is hidden
+        if (self._scenario == 'CUSTOM' and self._custom_ghost_x > 0.0 and mode == 'occlude_right'
+                and self._false_frames_sent < self._custom_ghost_frames):
+            fake_sent_now = True
+            self._false_frames_sent += 1
+            for k in range(3):
+                y0 = -2.45 + k * 0.7
+                fake = LaneSegment()
+                fake.id = 9000 + k
+                fake.side = RIGHT
+                fake.source = OBSERVED
+                fake.start = Point(x=self._custom_ghost_x, y=float(y0), z=0.0)
+                fake.end = Point(x=self._custom_ghost_x, y=float(y0 + 0.65), z=0.0)
                 fake.confidence = 0.65
                 out.segments.append(fake)
 

@@ -291,7 +291,7 @@ class LaneMemoryNode(Node):
             inf_now[int(sid)] = max(rem, add)
             if i < len(msg.influence_future):
                 inf_fut[int(sid)] = float(msg.influence_future[i])
-        self._core.update_influence(inf_now, inf_fut)
+        self._core.update_influence(inf_now, inf_fut, self._now_sec() if msg.valid else None)
 
     def _obs_cb(self, msg: LaneSegmentArray):
         pose = self._lookup_odom_pose()

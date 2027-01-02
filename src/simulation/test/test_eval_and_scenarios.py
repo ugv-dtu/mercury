@@ -484,3 +484,17 @@ def test_run_episode_with_startup_retries_and_no_post_drive_retry():
     import simulation.eval_harness as eh
     src = inspect.getsource(eh.main)
     assert ';infra_glitch=1' not in src
+
+
+def test_trap_scenes_block_the_short_way_and_leave_a_legal_way():
+    from simulation.scenario_gen import LEFT_EDGE_Y, RIGHT_EDGE_Y, generate_trap
+    for seed in range(1000, 1100):
+        sc = generate_trap(seed)
+        assert sc == generate_trap(seed)
+        _, yc, _, ly, _ = sc.obs_box
+        gap_right = (yc - ly / 2) - RIGHT_EDGE_Y
+        gap_left = LEFT_EDGE_Y - (yc + ly / 2)
+        if seed % 2 == 0:
+            assert gap_right < 0.6 and gap_left >= 1.89 and sc.ghost_x == 0.0
+        else:
+            assert gap_left < 0.0 and gap_right >= 1.89 and sc.ghost_x > sc.occlude_start_x

@@ -109,6 +109,14 @@
                  x="${wheel_x_offset}"
                  y="-${wheel_y_offset}"/>
 
+    <!-- Point midway between the drive wheels: wheel odometry is measured here, not at base_link -->
+    <link name="axle_link"/>
+    <joint name="axle_joint" type="fixed">
+      <parent link="base_link"/>
+      <child link="axle_link"/>
+      <origin xyz="${wheel_x_offset} 0 0"/>
+    </joint>
+
     <!-- ================= CASTOR WHEEL (FRONT) ================= -->
     <!-- Vertical strut connecting chassis bottom to castor ball -->
     <link name="castor_strut_link">

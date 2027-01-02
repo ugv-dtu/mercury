@@ -265,3 +265,79 @@ def test_blind_dist_ignores_far_and_single_frame_fakes():
     core.update_observations(real_ahead, now_sec=1.7)
     _, _, _, _, blind_ok = core.blind_status(now_sec=1.7, robot_pos=(2.0, 0.0))
     assert math.isclose(blind_ok, 0.0, abs_tol=1e-9)
+
+
+def _one_lane_core(policy):
+    core = LaneMemoryCore(LaneMemoryConfig(policy=policy))
+    core.step_odometry(0.0, 0.0)
+    obs = {'side': RIGHT, 'source': OBSERVED, 'start': (2.0, -1.0), 'end': (2.5, -1.0), 'confidence': 0.9}
+    for k in range(5):
+        core.update_observations([obs], now_sec=0.1 * k)
+    return core, core.segments[0].id
+
+
+def test_influence_life_forgets_lane_without_influence_after_t_min():
+    core, sid = _one_lane_core('influence_life')
+    for t in (0.9, 1.3):
+        core.update_influence({sid: 0.0}, {sid: 0.0}, t)
+        core.prune(t)
+        assert len(core.segments) == 1
+    core.update_influence({sid: 0.0}, {sid: 0.0}, 1.6)
+    core.prune(1.6)
+    assert not core.segments
+
+
+def test_influence_life_keeps_influential_or_unknown_lane_until_t_max():
+    for known in (True, False):
+        core, sid = _one_lane_core('influence_life')
+        for t in (5.0, 20.0, 28.0):
+            if known:
+                core.update_influence({sid: 1.0}, {sid: 0.0}, t)
+            core.prune(t)
+            assert len(core.segments) == 1
+        core.prune(31.0)
+        assert not core.segments
+
+
+def test_confidence_life_ignores_influence():
+    core, sid = _one_lane_core('confidence_life')
+    core.update_influence({sid: 0.0}, {sid: 0.0}, 20.0)
+    core.prune(20.0)
+    assert len(core.segments) == 1
+    core.prune(31.0)
+    assert not core.segments
+
+
+def test_recent_peak_influence_is_held_for_one_second():
+    core, sid = _one_lane_core('influence_life')
+    core.update_influence({sid: 1.0}, {sid: 0.0}, 10.0)
+    core.update_influence({sid: 0.0}, {sid: 0.0}, 10.9)
+    core.prune(10.9)
+    assert len(core.segments) == 1
+    core.update_influence({sid: 0.0}, {sid: 0.0}, 11.2)
+    core.prune(11.2)
+    assert not core.segments
+
+
+def test_evidence_life_grows_with_time_watched():
+    obs = {'side': RIGHT, 'source': OBSERVED, 'start': (2.0, -1.0), 'end': (2.5, -1.0), 'confidence': 0.9}
+    for frames, alive_at, dead_at in ((3, 2.0, 3.5), (30, 20.0, 29.0), (80, 30.0, 39.0)):
+        core = LaneMemoryCore(LaneMemoryConfig(policy='evidence_life'))
+        core.step_odometry(0.0, 0.0)
+        for k in range(frames):
+            core.update_observations([obs], now_sec=0.1 * k)
+        core.prune(alive_at)
+        assert len(core.segments) == 1, frames
+        core.prune(dead_at)
+        assert not core.segments, frames
+
+
+def test_replacing_segment_inherits_time_watched():
+    core = LaneMemoryCore(LaneMemoryConfig(policy='evidence_life'))
+    core.step_odometry(0.0, 0.0)
+    obs = {'side': RIGHT, 'source': OBSERVED, 'start': (2.0, -1.0), 'end': (2.5, -1.0), 'confidence': 0.9}
+    for k in range(21):
+        core.update_observations([obs], now_sec=0.1 * k)
+    core.update_observations([dict(obs, start=(2.0, -1.5), end=(2.5, -1.5))], now_sec=2.1)
+    assert len(core.segments) == 1
+    assert abs(core.segments[0].seen_sec - 2.0) < 1e-6

@@ -40,6 +40,42 @@ class RandomScenario:
     occlude_len_m: float
     clutter_count: int
     memory_needed_expected: bool
+    ghost_x: float = 0.0             # > 0: false line across the right side at this x
+    ghost_frames: int = 3            # number of frames the false line is seen
+
+
+TRAP_SEED_BASE = 1000
+
+
+def generate_trap(seed: int) -> RandomScenario:
+    """Hidden-lane detour: the short way round the obstacle crosses the hidden right lane edge.
+
+    Even seeds are 'trap' (real lane hidden). Odd seeds are 'ghost': the same kind of scene, mirrored in
+    difficulty, where the right side is free and a false line across it was seen just before it was hidden.
+    Ranges were fixed before any policy comparison was run.
+    """
+    rng = random.Random(30_000 + int(seed))
+    ghost = bool(int(seed) % 2)
+    obs_x = round(rng.uniform(2.8, 4.4), 3)
+    obs_lx = round(rng.uniform(0.6, 1.0), 3)
+    if ghost:
+        gap_right, gap_left = rng.uniform(1.9, 2.3), rng.uniform(-0.3, -0.1)
+    else:
+        gap_right, gap_left = rng.uniform(0.15, 0.45), rng.uniform(1.9, 2.3)
+    y0, y1 = RIGHT_EDGE_Y + gap_right, LEFT_EDGE_Y - gap_left
+    start_y = round(rng.uniform(-1.5, -0.9), 3)
+    occ_start = round(rng.uniform(0.3, 0.8), 3)
+    occ_len = round(obs_x + 0.5 * obs_lx + 1.0 - occ_start, 3)
+    return RandomScenario(
+        seed=int(seed), split='custom', start=(0.0, start_y, 0.0),
+        goal=(round(obs_x + 2.6, 3), round(rng.uniform(-1.5, -0.9), 3)),
+        obs_box=(obs_x, round(0.5 * (y0 + y1), 3), obs_lx, round(y1 - y0, 3), 0.6),
+        occlude_side='right', occlude_start_x=occ_start, occlude_len_m=occ_len,
+        clutter_count=0, memory_needed_expected=not ghost,
+        ghost_x=round(obs_x - 0.5 * obs_lx - rng.uniform(0.3, 0.8), 3) if ghost else 0.0,
+        # Seeds from 3000: false lines seen for longer too, so that a rule trusting long sightings can lose.
+        ghost_frames=(3, 10, 30)[(int(seed) // 2) % 3] if int(seed) >= 3000 else 3,
+    )
 
 
 def classify_seed(seed: int) -> str:
