@@ -53,7 +53,7 @@ from rosgraph_msgs.msg import Clock
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
-from simulation.scenario_gen import RandomScenario, generate_scenario, generate_trap
+from simulation.scenario_gen import RandomScenario, generate_mix, generate_scenario, generate_trap
 from simulation.track_geometry import TrackGeometry
 from simulation.watch_observer import WatchObserver
 
@@ -908,6 +908,8 @@ class EvalHarnessNode(Node):
                 'custom_clutter_count': int(random_scenario.clutter_count),
                 'custom_ghost_x': float(random_scenario.ghost_x),
                 'custom_ghost_frames': int(random_scenario.ghost_frames),
+                'custom_ghost_lines': json.dumps(random_scenario.ghost_lines) if random_scenario.ghost_lines else '',
+                'custom_hidden_sec': float(random_scenario.hidden_sec),
             }
         else:
             _, _, _, gx, gy, obs = SCENARIOS[scenario]
@@ -1264,6 +1266,8 @@ def main(args=None):
                         help='Use scenario_gen.generate_scenario(seed) instead of fixed SCENARIOS')
     parser.add_argument('--trap-suite', action='store_true',
                         help='Hidden-lane detour scenes (scenario_gen.generate_trap): even seeds trap, odd seeds ghost')
+    parser.add_argument('--mix-suite', action='store_true',
+                        help='Trap scenes with five false-line shapes and views that open again (generate_mix)')
     parser.add_argument('--allow-final', action='store_true',
                         help='Allow FINAL_SEEDS (100..119) with --random-suite after protocol approval')
     parser.add_argument('--balanced', action='store_true',
@@ -1280,9 +1284,12 @@ def main(args=None):
     parser.add_argument('--calibrate-drift', action='store_true')
     parsed, _ = parser.parse_known_args()
 
-    parsed.random_suite = parsed.random_suite or parsed.trap_suite
+    parsed.random_suite = parsed.random_suite or parsed.trap_suite or parsed.mix_suite
+    suite_tag = 'M' if parsed.mix_suite else 'H' if parsed.trap_suite else 'R'
 
     def make_scene(seed):
+        if parsed.mix_suite:
+            return generate_mix(seed)
         if parsed.trap_suite:
             return generate_trap(seed)
         return generate_scenario(seed, allow_final=parsed.allow_final)
@@ -1376,7 +1383,7 @@ def main(args=None):
 
         for policy, scen, seed in schedule:
             rand_sc = make_scene(seed) if parsed.random_suite else None
-            scen_label = f'{"H" if parsed.trap_suite else "R"}{seed}' if rand_sc is not None else scen
+            scen_label = f'{suite_tag}{seed}' if rand_sc is not None else scen
             note_key = (
                 f'{"watch=1;" if parsed.watch else ""}'
                 f'ablation={parsed.ablation}'
@@ -1396,7 +1403,7 @@ def main(args=None):
                 '--ep-log-dir', ep_log_dir,
             ]
             if parsed.random_suite:
-                cmd.append('--trap-suite' if parsed.trap_suite else '--random-suite')
+                cmd.append('--mix-suite' if parsed.mix_suite else '--trap-suite' if parsed.trap_suite else '--random-suite')
                 if parsed.allow_final:
                     cmd.append('--allow-final')
             else:
@@ -1560,7 +1567,7 @@ def main(args=None):
 
             for policy, scen, seed in schedule:
                 rand_sc = make_scene(seed) if parsed.random_suite else None
-                scen_label = f'{"H" if parsed.trap_suite else "R"}{seed}' if rand_sc is not None else scen
+                scen_label = f'{suite_tag}{seed}' if rand_sc is not None else scen
                 note_key = (
                     f'{"watch=1;" if parsed.watch else ""}'
                     f'ablation={parsed.ablation}'
@@ -1575,7 +1582,7 @@ def main(args=None):
                 def _run_once():
                     return node.run_episode(
                         tg, policy, scen_label, seed, parsed.ablation,
-                        timeout_sim_sec=140.0 if parsed.trap_suite else 95.0,  # the legal way round is longer
+                        timeout_sim_sec=180.0 if parsed.mix_suite else 140.0 if parsed.trap_suite else 95.0,  # the legal way round is longer
                         log_path=log_path,
                         enable_faults=enable_faults,
                         random_scenario=rand_sc,

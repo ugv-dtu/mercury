@@ -3,6 +3,7 @@ uint32[] segment_ids
 float32[] influence_removed
 float32[] influence_added
 float32[] influence_future
+float32[] influence_block      # largest of the three, from the segment's own 1 m block only
 float32 kl_bound_vx
 float32 kl_bound_wz
 float32 effective_samples

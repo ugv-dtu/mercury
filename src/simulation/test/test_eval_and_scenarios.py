@@ -178,6 +178,8 @@ def test_random_suite_wiring_into_fault_node():
             _custom_occ_side=occ_sc.occlude_side,
             _custom_occ_start=occ_sc.occlude_start_x,
             _custom_occ_len=occ_sc.occlude_len_m,
+            _hidden_since=None,
+            _custom_hidden_sec=0.0,
         )
         return LaneFaultNode._is_blind_frame(fake)
 
@@ -498,3 +500,18 @@ def test_trap_scenes_block_the_short_way_and_leave_a_legal_way():
             assert gap_right < 0.6 and gap_left >= 1.89 and sc.ghost_x == 0.0
         else:
             assert gap_left < 0.0 and gap_right >= 1.89 and sc.ghost_x > sc.occlude_start_x
+
+
+def test_mix_scenes_cover_every_false_line_and_view_equally():
+    from collections import Counter
+    from simulation.scenario_gen import GHOST_KINDS, generate_mix, generate_trap
+    scenes = [generate_mix(s) for s in range(1200, 1260)]
+    assert scenes == [generate_mix(s) for s in range(1200, 1260)]
+    ghosts = [s for s in scenes if s.ghost_kind]
+    assert len(ghosts) == 30
+    combos = Counter((g.ghost_kind, g.ghost_frames, g.hidden_sec > 0) for g in ghosts)
+    assert len(combos) == len(GHOST_KINDS) * 3 * 2 and set(combos.values()) == {1}
+    for s in scenes:
+        assert s.obs_box == generate_trap(s.seed).obs_box
+        assert s.hidden_sec == 0.0 or 10.0 <= s.hidden_sec <= 35.0
+        assert bool(s.ghost_lines) == bool(s.seed % 2)

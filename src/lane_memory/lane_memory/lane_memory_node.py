@@ -44,6 +44,7 @@ from nav_msgs.msg import OccupancyGrid
 from std_msgs.msg import String
 
 from lane_memory.memory_core import (
+    CARE_POLICIES,
     LaneMemoryConfig,
     LaneMemoryCore,
     clear_oriented_footprint,
@@ -189,6 +190,8 @@ class LaneMemoryNode(Node):
 
         self._segments_pub = self.create_publisher(
             LaneSegmentArray, '/lane_memory/segments', obs_qos)
+        self._doubtful_pub = self.create_publisher(
+            LaneSegmentArray, '/lane_memory/doubtful', obs_qos)
         self._local_map_pub = self.create_publisher(
             OccupancyGrid, '/perception/lane_costmap_local', latched_qos)
         self._global_map_pub = self.create_publisher(
@@ -237,7 +240,13 @@ class LaneMemoryNode(Node):
         for p in params:
             n, v = p.name, p.value
             if n == 'memory_policy':
-                self._core.cfg.policy = str(v)
+                # 'fixed_long@8' or 'path_distance@2' also sets the number of seconds or metres
+                name, _, num = str(v).partition('@')
+                self._core.cfg.policy = name
+                if num and name == 'fixed_long':
+                    self._core.cfg.fixed_long_decay_sec = float(num)
+                elif num and name == 'path_distance':
+                    self._core.cfg.path_distance_max_m = float(num)
             elif n == 'max_segments':
                 self._core.cfg.max_segments = int(v)
             elif n == 'enable_keep_nearby':
@@ -285,13 +294,14 @@ class LaneMemoryNode(Node):
     def _inf_cb(self, msg: LaneInfluence):
         inf_now: Dict[int, float] = {}
         inf_fut: Dict[int, float] = {}
+        inf_block: Dict[int, float] = dict(zip(map(int, msg.segment_ids), map(float, msg.influence_block)))
         for i, sid in enumerate(msg.segment_ids):
             rem = float(msg.influence_removed[i]) if i < len(msg.influence_removed) else 0.0
             add = float(msg.influence_added[i]) if i < len(msg.influence_added) else 0.0
             inf_now[int(sid)] = max(rem, add)
             if i < len(msg.influence_future):
                 inf_fut[int(sid)] = float(msg.influence_future[i])
-        self._core.update_influence(inf_now, inf_fut, self._now_sec() if msg.valid else None)
+        self._core.update_influence(inf_now, inf_fut, self._now_sec() if msg.valid else None, inf_block)
 
     def _obs_cb(self, msg: LaneSegmentArray):
         pose = self._lookup_odom_pose()
@@ -316,10 +326,17 @@ class LaneMemoryNode(Node):
         self._core.update_observations(obs_list, now_sec, visibility_fn=self._is_visible)
 
     def _publish_segments(self, stamp_msg):
+        self._segments_pub.publish(self._to_msg(self._core.segments, stamp_msg))
+        doubtful = self._to_msg(self._core.doubtful, stamp_msg)
+        for m in doubtful.segments:
+            m.existence_prob = 1.0  # the critic asks: what if this lane were real?
+        self._doubtful_pub.publish(doubtful)
+
+    def _to_msg(self, segments, stamp_msg) -> LaneSegmentArray:
         arr = LaneSegmentArray()
         arr.header.stamp = stamp_msg
         arr.header.frame_id = 'odom'
-        for s in self._core.segments:
+        for s in segments:
             m = LaneSegment()
             m.id = int(s.id)
             m.side = int(s.side)
@@ -336,7 +353,7 @@ class LaneMemoryNode(Node):
             m.influence_future = float(s.influence_future)
             m.keep_value = float(s.keep_value)
             arr.segments.append(m)
-        self._segments_pub.publish(arr)
+        return arr
 
     def _local_tick(self):
         pose = self._lookup_odom_pose()
@@ -352,9 +369,12 @@ class LaneMemoryNode(Node):
         now_sec = self._now_sec()
         self._core.prune(now_sec)
 
-        if self._enable_unseen_slowdown:
-            pct, should_stop, _, _, blind_m = self._core.blind_status(now_sec, robot_pos)
-            pct = round(max(20.0, float(pct)), 1)
+        care = self._core.cfg.policy in CARE_POLICIES
+        if self._enable_unseen_slowdown or care:
+            pct, should_stop, blind_m = 100.0, False, 0.0
+            if self._enable_unseen_slowdown:
+                pct, should_stop, _, _, blind_m = self._core.blind_status(now_sec, robot_pos)
+            pct = round(max(20.0, min(float(pct), self._core.care_speed_limit())), 1)
             if abs(pct - self._last_speed_pct) >= 2.0 or (pct == 100.0 and self._last_speed_pct < 100.0):
                 sl = SpeedLimit()
                 sl.header.stamp = self.get_clock().now().to_msg()

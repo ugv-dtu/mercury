@@ -11,6 +11,7 @@ Triggered by robot ground-truth x/odom + simulation time with deterministic RNG.
 """
 
 import array
+import json
 import math
 import random
 from typing import Optional
@@ -46,6 +47,8 @@ class LaneFaultNode(Node):
         self.declare_parameter('custom_clutter_count', 0)
         self.declare_parameter('custom_ghost_x', 0.0)
         self.declare_parameter('custom_ghost_frames', 3)
+        self.declare_parameter('custom_ghost_lines', '')      # JSON [[x0, y0, x1, y1], ...], replaces custom_ghost_x
+        self.declare_parameter('custom_hidden_sec', 0.0)      # > 0: the hidden area opens again after this time
 
         self._scenario = str(self.get_parameter('scenario').value).upper()
         self._seed = int(self.get_parameter('seed').value)
@@ -56,6 +59,9 @@ class LaneFaultNode(Node):
         self._custom_clutter = int(self.get_parameter('custom_clutter_count').value)
         self._custom_ghost_x = float(self.get_parameter('custom_ghost_x').value)
         self._custom_ghost_frames = int(self.get_parameter('custom_ghost_frames').value)
+        self._custom_ghost_lines = []
+        self._custom_hidden_sec = float(self.get_parameter('custom_hidden_sec').value)
+        self._hidden_since: Optional[float] = None
 
         self._rng = random.Random(self._seed)
         self._np_rng = np.random.default_rng(self._seed)
@@ -110,6 +116,7 @@ class LaneFaultNode(Node):
         self._trigger_t = None
         self._false_frames_sent = 0
         self._clutter_ids_phase = 0
+        self._hidden_since = None
 
     def _reset_cb(self, _req, res):
         self._reset_state()
@@ -137,6 +144,10 @@ class LaneFaultNode(Node):
                 self._custom_ghost_x = float(p.value)
             elif p.name == 'custom_ghost_frames':
                 self._custom_ghost_frames = int(p.value)
+            elif p.name == 'custom_ghost_lines':
+                self._custom_ghost_lines = json.loads(p.value) if p.value else []
+            elif p.name == 'custom_hidden_sec':
+                self._custom_hidden_sec = float(p.value)
         self._reset_state()
         return SetParametersResult(successful=True)
 
@@ -168,7 +179,13 @@ class LaneFaultNode(Node):
             return 'occlude_right' if (trig <= self._gt_x <= trig + 2.5) else 'none'
         if self._scenario == 'CUSTOM':
             if self._custom_occ_side == 'right' and self._custom_occ_len > 0.0:
-                return 'occlude_right' if (self._custom_occ_start <= self._gt_x <= self._custom_occ_start + self._custom_occ_len) else 'none'
+                if not self._custom_occ_start <= self._gt_x <= self._custom_occ_start + self._custom_occ_len:
+                    return 'none'
+                if self._hidden_since is None:
+                    self._hidden_since = now
+                if self._custom_hidden_sec > 0.0 and now - self._hidden_since > self._custom_hidden_sec:
+                    return 'none'
+                return 'occlude_right'
             return 'none'
         if self._scenario == 'T3':
             return 'blackout' if self._window_active(17.5 + jitter, 3.5) else 'none'
@@ -272,18 +289,19 @@ class LaneFaultNode(Node):
                 out.segments.append(fake)
 
         # Ghost: a false line across the right side, seen in the first 3 frames after the area is hidden
-        if (self._scenario == 'CUSTOM' and self._custom_ghost_x > 0.0 and mode == 'occlude_right'
+        if (self._scenario == 'CUSTOM' and (self._custom_ghost_x > 0.0 or self._custom_ghost_lines) and mode == 'occlude_right'
                 and self._false_frames_sent < self._custom_ghost_frames):
             fake_sent_now = True
             self._false_frames_sent += 1
-            for k in range(3):
-                y0 = -2.45 + k * 0.7
+            gx = self._custom_ghost_x
+            lines = self._custom_ghost_lines or [(gx, -2.45 + k * 0.7, gx, -1.8 + k * 0.7) for k in range(3)]
+            for k, (x0, y0, x1, y1) in enumerate(lines):
                 fake = LaneSegment()
                 fake.id = 9000 + k
                 fake.side = RIGHT
                 fake.source = OBSERVED
-                fake.start = Point(x=self._custom_ghost_x, y=float(y0), z=0.0)
-                fake.end = Point(x=self._custom_ghost_x, y=float(y0 + 0.65), z=0.0)
+                fake.start = Point(x=float(x0), y=float(y0), z=0.0)
+                fake.end = Point(x=float(x1), y=float(y1), z=0.0)
                 fake.confidence = 0.65
                 out.segments.append(fake)
 

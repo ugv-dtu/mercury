@@ -15,6 +15,7 @@ namespace
 struct GroupDef
 {
   std::vector<size_t> seg_indices;
+  bool is_block{false};
 };
 
 // Distance squared from point (px, py) to segment (x0, y0)-(x1, y1)
@@ -62,6 +63,7 @@ void LaneInfluenceCritic::initialize()
 {
   auto getParam = parameters_handler_->getParamGetter(name_);
   getParam(segments_topic_, "segments_topic", std::string("/lane_memory/segments"));
+  getParam(doubtful_topic_, "doubtful_topic", std::string("/lane_memory/doubtful"));
   getParam(influence_topic_, "influence_topic", std::string("/lane_memory/influence"));
   getParam(min_ess_, "min_ess", 5.0f);
   getParam(block_size_m_, "block_size_m", 1.0f);
@@ -102,6 +104,12 @@ void LaneInfluenceCritic::initialize()
     seg_sub_ = node->create_subscription<lane_memory_msgs::msg::LaneSegmentArray>(
       segments_topic_, rclcpp::QoS(5).reliable(),
       std::bind(&LaneInfluenceCritic::segmentsCallback, this, std::placeholders::_1));
+    doubt_sub_ = node->create_subscription<lane_memory_msgs::msg::LaneSegmentArray>(
+      doubtful_topic_, rclcpp::QoS(5).reliable(),
+      [this](const lane_memory_msgs::msg::LaneSegmentArray::SharedPtr msg) {
+        std::lock_guard<std::mutex> lock(seg_mutex_);
+        doubtful_segments_ = msg->segments;
+      });
     inf_pub_ = node->create_publisher<lane_memory_msgs::msg::LaneInfluence>(
       influence_topic_, rclcpp::QoS(5).reliable());
     inf_pub_->on_activate();
@@ -132,9 +140,13 @@ void LaneInfluenceCritic::score(CriticData & data)
   const auto t_start = std::chrono::steady_clock::now();
 
   std::vector<lane_memory_msgs::msg::LaneSegment> raw_copy;
+  size_t n_known = 0;
   {
     std::lock_guard<std::mutex> lock(seg_mutex_);
     raw_copy = raw_segments_;
+    n_known = raw_copy.size();
+    // Doubtful lanes add no cost to any path. They are only scored: would they change the steering if real?
+    raw_copy.insert(raw_copy.end(), doubtful_segments_.begin(), doubtful_segments_.end());
   }
 
   lane_memory_msgs::msg::LaneInfluence out_msg;
@@ -206,7 +218,7 @@ void LaneInfluenceCritic::score(CriticData & data)
       }
       const float c = lane_cost_weight_ * r;
       risks[s * batch_size + i] = c;
-      if (static_cast<double>(c) > c_all[i]) {
+      if (active_orig_idx[s] < n_known && static_cast<double>(c) > c_all[i]) {
         c_all[i] = static_cast<double>(c);
       }
     }
@@ -358,34 +370,35 @@ void LaneInfluenceCritic::score(CriticData & data)
 
   // 4. Build groups: whole LEFT, whole RIGHT, plus 1m longitudinal blocks per side
   std::vector<GroupDef> groups;
-  GroupDef left_grp, right_grp;
+  GroupDef side_grp[2][2];  // [doubtful][left, right]: known and doubtful lanes are never mixed
   std::unordered_map<int, GroupDef> block_groups;
   const float inv_blk = 1.0f / std::max(0.25f, block_size_m_);
   for (size_t s = 0; s < n_act; ++s) {
-    if (segs[s].side == lane_influence_critic::SIDE_LEFT) {
-      left_grp.seg_indices.push_back(s);
-    } else {
-      right_grp.seg_indices.push_back(s);
-    }
+    const int doubtful = active_orig_idx[s] >= n_known ? 1 : 0;
+    const int right = segs[s].side == lane_influence_critic::SIDE_LEFT ? 0 : 1;
+    side_grp[doubtful][right].seg_indices.push_back(s);
     const float mx = 0.5f * (segs[s].x0 + segs[s].x1) - rx0;
     const float my = 0.5f * (segs[s].y0 + segs[s].y1) - ry0;
     const float along = mx * ref_fx + my * ref_fy;
     const int bin = static_cast<int>(std::floor(along * inv_blk));
-    const int key = (static_cast<int>(segs[s].side) << 16) ^ (bin & 0xFFFF);
+    const int key = (doubtful << 17) ^ (right << 16) ^ (bin & 0xFFFF);
     block_groups[key].seg_indices.push_back(s);
   }
-  if (!left_grp.seg_indices.empty()) {
-    groups.push_back(std::move(left_grp));
-  }
-  if (!right_grp.seg_indices.empty()) {
-    groups.push_back(std::move(right_grp));
-  }
+  // Blocks first: moving a side group empties it, so its size must be compared before the move.
   for (auto & kv : block_groups) {
-    if (kv.second.seg_indices.size() <
-      ((segs[kv.second.seg_indices[0]].side == lane_influence_critic::SIDE_LEFT) ?
-      left_grp.seg_indices.size() : right_grp.seg_indices.size()))
-    {
+    auto & whole = side_grp[(kv.first >> 17) & 1][(kv.first >> 16) & 1];
+    kv.second.is_block = true;
+    if (kv.second.seg_indices.size() < whole.seg_indices.size()) {
       groups.push_back(std::move(kv.second));
+    } else {
+      whole.is_block = true;  // the whole side is one block
+    }
+  }
+  for (auto & kind : side_grp) {
+    for (auto & grp : kind) {
+      if (!grp.seg_indices.empty()) {
+        groups.push_back(std::move(grp));
+      }
     }
   }
 
@@ -393,6 +406,7 @@ void LaneInfluenceCritic::score(CriticData & data)
   std::vector<float> seg_d_rem(n_seg, 0.0f);
   std::vector<float> seg_d_add(n_seg, 0.0f);
   std::vector<float> seg_d_fut(n_seg, 0.0f);
+  std::vector<float> seg_d_blk(n_seg, 0.0f);
 
   std::vector<uint8_t> in_grp(n_act, 0);
   std::vector<double> delta_rem(batch_size, 0.0);
@@ -415,7 +429,7 @@ void LaneInfluenceCritic::score(CriticData & data)
           if (c > c_only_g) {
             c_only_g = c;
           }
-        } else {
+        } else if (active_orig_idx[s] < n_known) {
           if (c > c_without) {
             c_without = c;
           }
@@ -457,6 +471,9 @@ void LaneInfluenceCritic::score(CriticData & data)
       seg_d_rem[idx] = std::max(seg_d_rem[idx], static_cast<float>(d_rem));
       seg_d_add[idx] = std::max(seg_d_add[idx], static_cast<float>(d_add));
       seg_d_fut[idx] = std::max(seg_d_fut[idx], static_cast<float>(d_fut));
+      if (grp.is_block) {
+        seg_d_blk[idx] = static_cast<float>(std::max({d_rem, d_add, d_fut}));
+      }
     }
   }
 
@@ -470,6 +487,7 @@ void LaneInfluenceCritic::score(CriticData & data)
     out_msg.influence_removed.push_back(seg_d_rem[s]);
     out_msg.influence_added.push_back(seg_d_add[s]);
     out_msg.influence_future.push_back(seg_d_fut[s]);
+    out_msg.influence_block.push_back(seg_d_blk[s]);
     max_d_now = std::max(max_d_now, static_cast<double>(std::max(seg_d_rem[s], seg_d_add[s])));
   }
 

@@ -29,9 +29,11 @@ protected:
   void segmentsCallback(const lane_memory_msgs::msg::LaneSegmentArray::SharedPtr msg);
 
   rclcpp::Subscription<lane_memory_msgs::msg::LaneSegmentArray>::SharedPtr seg_sub_;
+  rclcpp::Subscription<lane_memory_msgs::msg::LaneSegmentArray>::SharedPtr doubt_sub_;
   rclcpp_lifecycle::LifecyclePublisher<lane_memory_msgs::msg::LaneInfluence>::SharedPtr inf_pub_;
   std::mutex seg_mutex_;
   std::vector<lane_memory_msgs::msg::LaneSegment> raw_segments_;
+  std::vector<lane_memory_msgs::msg::LaneSegment> doubtful_segments_;
 
   // Mirrors LaneCrossCritic & MPPI parameters for exact counterfactual S_i - C_i(G) + C_i(G \ g)
   float lane_cost_weight_{50.0f};
@@ -57,6 +59,7 @@ protected:
   int publish_stride_{1};
   int cycle_count_{0};
   std::string segments_topic_{"/lane_memory/segments"};
+  std::string doubtful_topic_{"/lane_memory/doubtful"};
   std::string influence_topic_{"/lane_memory/influence"};
 };
 

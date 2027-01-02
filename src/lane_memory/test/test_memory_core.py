@@ -341,3 +341,128 @@ def test_replacing_segment_inherits_time_watched():
     core.update_observations([dict(obs, start=(2.0, -1.5), end=(2.5, -1.5))], now_sec=2.1)
     assert len(core.segments) == 1
     assert abs(core.segments[0].seen_sec - 2.0) < 1e-6
+
+
+def _piece(x0, y0, x1, y1, side=RIGHT):
+    return {'side': side, 'source': OBSERVED, 'start': (x0, y0), 'end': (x1, y1), 'confidence': 0.9}
+
+
+def _structure_core(policy, ghost, ghost_frames):
+    """Real straight lane watched for 4 s, then a false line for some frames. Returns (core, last time)."""
+    core = LaneMemoryCore(LaneMemoryConfig(policy=policy))
+    core.step_odometry(0.0, -1.2)
+    real = [_piece(1.0 + 0.25 * k, -2.5, 1.25 + 0.25 * k, -2.5) for k in range(5)]
+    t = 0.0
+    for _ in range(40):
+        t += 0.1
+        core.update_observations(real, now_sec=t)
+    for _ in range(ghost_frames):
+        t += 0.1
+        core.update_observations(ghost, now_sec=t)
+    return core, t
+
+
+GHOSTS = {
+    'across': [_piece(2.0, -2.4 + 0.25 * k, 2.0, -2.15 + 0.25 * k) for k in range(6)],
+    'parallel': [_piece(1.0 + 0.25 * k, -1.7, 1.25 + 0.25 * k, -1.7) for k in range(6)],
+}
+
+
+def test_structure_life_drops_lines_that_do_not_fit_and_keeps_the_real_lane():
+    for name, ghost in GHOSTS.items():
+        core, t = _structure_core('structure_life', ghost, 10)
+        assert len(core.segments) == 11, name
+        core.prune(t + 2.0)
+        assert len(core.segments) == 5, name
+        assert all(s.start[1] == -2.5 and s.fits for s in core.segments), name
+
+
+def test_structure_life_keeps_a_gently_curved_lane():
+    radius, pieces = 6.0, []
+    for k in range(12):
+        a, b = 0.25 * k / radius, 0.25 * (k + 1) / radius
+        pieces.append(_piece(radius * math.sin(a), radius * (1 - math.cos(a)) - 2.5,
+                             radius * math.sin(b), radius * (1 - math.cos(b)) - 2.5))
+    core = LaneMemoryCore(LaneMemoryConfig(policy='structure_life'))
+    for k in range(20):
+        core.update_observations(pieces, now_sec=0.1 * k)
+    core.prune(8.0)
+    assert len(core.segments) == 12 and all(s.fits for s in core.segments)
+
+
+def _care_core(policy='structure_care', ghost=True):
+    core, t = _structure_core(policy, GHOSTS['across'] if ghost else [], 10 if ghost else 0)
+    core.prune(t + 2.0)
+    return core, t + 2.0
+
+
+def test_doubtful_lane_is_off_the_map_and_slows_only_if_it_matters():
+    for influence, slow in ((0.5, True), (0.0, False)):
+        core, t = _care_core()
+        assert len(core.segments) == 5 and len(core.doubtful) == 6
+        assert core.care_speed_limit() == 100.0
+        ids = {s.id: influence for s in core.doubtful}
+        core.update_influence({i: 0.5 for i in ids}, ids, t, ids)  # only the block score counts
+        core.prune(t)
+        assert (core.care_speed_limit() == 25.0) is slow
+
+
+def test_check_runs_to_the_end_then_ignores_a_line_that_does_not_fit():
+    core, t = _care_core()
+    ids = {s.id: 0.5 for s in core.doubtful}
+    core.update_influence(ids, ids, t, ids)
+    core.prune(t)
+    zero = {i: 0.0 for i in ids}
+    core.update_influence(zero, zero, t + 5.0, zero)
+    core.prune(t + 5.0)
+    assert core.care_speed_limit() == 25.0
+    core.prune(t + 10.5)
+    assert core.care_speed_limit() == 100.0 and not core.doubtful and len(core.segments) == 5
+
+
+def test_unanswered_check_puts_a_fitting_lane_back_on_the_map():
+    core, t = _care_core(ghost=False)
+    t += 40.0
+    core.prune(t)
+    assert not core.segments and len(core.doubtful) == 5
+    ids = {s.id: 0.5 for s in core.doubtful}
+    core.update_influence(ids, ids, t, ids)
+    core.prune(t)
+    core.prune(t + 10.5)
+    assert len(core.segments) == 5 and not core.doubtful
+    core.prune(t + 10.6)
+    assert len(core.segments) == 5
+
+
+def test_camera_answer_ends_the_check():
+    core, t = _care_core()
+    ids = {s.id: 0.5 for s in core.doubtful}
+    core.update_influence(ids, ids, t, ids)
+    core.prune(t)
+    for k in range(8):  # looks at the area and sees no line
+        core.update_observations([], now_sec=t + 0.3 * k, visibility_fn=lambda x, y: y > -2.45)
+    assert not core.doubtful and core.care_speed_limit() == 100.0 and len(core.segments) == 5
+
+
+def test_doubtful_lane_seen_again_returns_with_its_history():
+    core, t = _care_core(ghost=False)
+    core.prune(t + 40.0)
+    before = max(s.seen_sec for s in core.doubtful)
+    core.update_observations([_piece(1.0, -2.5, 1.25, -2.5)], now_sec=t + 41.0)
+    assert len(core.segments) == 1 and len(core.doubtful) == 4
+    assert core.segments[0].seen_sec >= before - 1e-9
+
+
+def test_care_control_uses_distance_instead_of_influence():
+    core, t = _care_core('structure_care_noinf')
+    core.step_odometry(1.0, -1.2)
+    core.prune(t)
+    assert core.care_speed_limit() == 25.0
+
+
+def test_one_check_covers_the_whole_line():
+    core, t = _care_core()
+    first = core.doubtful[0].id
+    core.update_influence({first: 0.5}, {first: 0.5}, t, {first: 0.5})
+    core.prune(t)
+    assert all(s.check_since_sec == t for s in core.doubtful)

@@ -4,7 +4,8 @@ Debug seeds (0..4) and final evaluation seeds (100..109) are strictly disjoint.
 Includes neutral cases where lane memory is NOT needed (no occlusion, wide lane, no obstacle).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import math
 import random
 from typing import Optional, Tuple
 
@@ -42,6 +43,9 @@ class RandomScenario:
     memory_needed_expected: bool
     ghost_x: float = 0.0             # > 0: false line across the right side at this x
     ghost_frames: int = 3            # number of frames the false line is seen
+    ghost_kind: str = ''             # '' | one of GHOST_KINDS
+    ghost_lines: Tuple[Tuple[float, float, float, float], ...] = ()
+    hidden_sec: float = 0.0          # > 0: the hidden area opens again after this time
 
 
 TRAP_SEED_BASE = 1000
@@ -76,6 +80,44 @@ def generate_trap(seed: int) -> RandomScenario:
         # Seeds from 3000: false lines seen for longer too, so that a rule trusting long sightings can lose.
         ghost_frames=(3, 10, 30)[(int(seed) // 2) % 3] if int(seed) >= 3000 else 3,
     )
+
+
+GHOST_KINDS = ('across', 'diagonal', 'parallel', 'bend', 'fragments')
+
+
+def _pieces(x: float, y: float, angle: float, length: float):
+    """One straight line cut into 0.25 m pieces, the length the lane detector sends."""
+    c, s = 0.25 * math.cos(angle), 0.25 * math.sin(angle)
+    return [(x + k * c, y + k * s, x + (k + 1) * c, y + (k + 1) * s) for k in range(int(round(length / 0.25)))]
+
+
+def generate_mix(seed: int) -> RandomScenario:
+    """Trap scenes with five shapes of false line, and a view that opens again in half of the scenes.
+
+    Even seeds hide a real lane, odd seeds show a false one. Every 60 seeds cover each false-line shape,
+    3, 10 or 30 frames, and both view types equally often.
+    """
+    base = generate_trap(seed)
+    rng = random.Random(50_000 + int(seed))
+    k = int(seed) // 2
+    hidden_sec = round(rng.uniform(10.0, 35.0), 1) if k % 2 else 0.0
+    if not int(seed) % 2:
+        return replace(base, hidden_sec=hidden_sec)
+    kind, gx = GHOST_KINDS[(k // 2) % 5], base.ghost_x
+    if kind == 'across':
+        lines = _pieces(gx, -2.45, 0.5 * math.pi, 2.0)
+    elif kind == 'diagonal':
+        lines = _pieces(gx - 0.8, -2.45, math.radians(rng.uniform(40.0, 60.0)), 2.5)
+    elif kind == 'parallel':
+        lines = _pieces(gx - 1.2, RIGHT_EDGE_Y + rng.uniform(0.7, 1.3), math.radians(rng.uniform(-5.0, 5.0)), 2.5)
+    elif kind == 'bend':
+        # Leaves the real lane line and turns into the road: the hardest one to tell from a real bend.
+        lines = _pieces(gx - 1.5, RIGHT_EDGE_Y, math.radians(rng.uniform(25.0, 40.0)), 3.0)
+    else:
+        lines = [p for _ in range(5) for p in _pieces(gx + rng.uniform(-0.7, 0.7), rng.uniform(-2.3, -0.6),
+                                                      rng.uniform(-1.5, 1.5), 0.25)]
+    return replace(base, hidden_sec=hidden_sec, ghost_kind=kind, ghost_frames=(3, 10, 30)[(k // 10) % 3],
+                   ghost_lines=tuple(tuple(round(v, 3) for v in p) for p in lines))
 
 
 def classify_seed(seed: int) -> str:

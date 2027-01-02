@@ -13,6 +13,31 @@ OBSERVED = 0
 EXTRAPOLATED = 1
 COASTED = 2
 
+# Lanes that fit the known road are kept by evidence, the rest are dropped after t_min.
+# Care policies keep dropped lanes on a doubtful list (off the map), and slow down to look again if one matters.
+STRUCTURE_POLICIES = ('structure_life', 'structure_care', 'structure_care_noinf')
+CARE_POLICIES = ('structure_care', 'structure_care_noinf')
+# These use the influence of the lane piece's own 1 m block, not of its whole side
+BLOCK_POLICIES = ('influence_block_life', 'structure_care')
+EVIDENCE_POLICIES = ('evidence_life', 'evidence_influence_life') + STRUCTURE_POLICIES
+
+
+def lines_agree(a0: Tuple[float, float], a1: Tuple[float, float],
+                b0: Tuple[float, float], b1: Tuple[float, float],
+                ang_tol_rad: float = 0.26, lat_tol_m: float = 0.15,
+                curvature: float = 0.25) -> bool:
+    """True if two short line pieces can belong to one smooth lane (the allowed bend grows with distance)."""
+    ta = math.atan2(a1[1] - a0[1], a1[0] - a0[0])
+    tb = math.atan2(b1[1] - b0[1], b1[0] - b0[0])
+    diff = abs((ta - tb + 0.5 * math.pi) % math.pi - 0.5 * math.pi)
+    rx = 0.5 * (b0[0] + b1[0] - a0[0] - a1[0])
+    ry = 0.5 * (b0[1] + b1[1] - a0[1] - a1[1])
+    gap = math.hypot(rx, ry)
+    if diff > ang_tol_rad + curvature * gap:
+        return False
+    lat = max(abs(-math.sin(t) * rx + math.cos(t) * ry) for t in (ta, tb))
+    return lat <= lat_tol_m + 0.05 * gap + 0.5 * curvature * gap * gap
+
 
 def sigmoid(log_odds: float) -> float:
     if log_odds >= 0.0:
@@ -175,6 +200,15 @@ class LaneMemoryConfig:
     life_influence_hold_sec: float = 1.0
     # Policies evidence_life, evidence_influence_life: seconds of memory earned per second the lane was seen
     life_evidence_gain: float = 8.0
+    # Structure policies: compare each lane piece with same-side pieces this close
+    fit_range_m: float = 4.0
+    fit_width_tol_m: float = 0.5
+    fit_min_ratio: float = 0.7
+    # Care policies: drive at this speed for this long, or until the camera gives an answer
+    care_hold_sec: float = 10.0
+    care_speed_pct: float = 25.0
+    care_influence_min: float = 0.1  # half of life_influence_ref
+    care_dist_m: float = 1.5         # trigger for the control without influence
 
 
 @dataclass
@@ -198,6 +232,8 @@ class SegmentState:
     influence_peak_sec: float = -math.inf
     influence_sec: float = -math.inf
     seen_sec: float = 0.0
+    fits: bool = True
+    check_since_sec: Optional[float] = None
 
     @property
     def midpoint(self) -> Tuple[float, float]:
@@ -221,10 +257,16 @@ class LaneMemoryCore:
         self.eviction_events: int = 0
         self.max_dfut_vs_noinf_changed: int = 0
         self.dfut_vs_noinf_events: int = 0
+        self._lane_width: Optional[float] = None
+        self._doubtful: Dict[int, SegmentState] = {}
 
     @property
     def segments(self) -> List[SegmentState]:
         return list(self._segments.values())
+
+    @property
+    def doubtful(self) -> List[SegmentState]:
+        return list(self._doubtful.values())
 
     def reset(self) -> None:
         self._segments.clear()
@@ -236,6 +278,8 @@ class LaneMemoryCore:
         self.eviction_events = 0
         self.max_dfut_vs_noinf_changed = 0
         self.dfut_vs_noinf_events = 0
+        self._lane_width = None
+        self._doubtful.clear()
 
     def _compute_sigma(self, d: float) -> float:
         if self.cfg.policy in ('fixed', 'fixed_long', 'path_distance'):
@@ -258,7 +302,7 @@ class LaneMemoryCore:
         if ds > 0.0:
             if self._last_observed_sec is not None:
                 self._blind_travel_m += ds
-            for seg in self._segments.values():
+            for seg in [*self._segments.values(), *self._doubtful.values()]:
                 seg.distance_since_seen_m += ds
                 seg.sigma_m = self._compute_sigma(seg.distance_since_seen_m)
         return ds
@@ -302,6 +346,10 @@ class LaneMemoryCore:
                 continue
             if exclude_ids and sid in exclude_ids:
                 continue
+            if (self.cfg.policy in STRUCTURE_POLICIES
+                    and seg.seen_sec > self._segments[exclude_id].seen_sec
+                    and not lines_agree(seg.start, seg.end, start, end)):
+                continue  # a new, different line must not erase a better-known one
             smx, smy = seg.midpoint
             rx, ry = smx - mx, smy - my
             across = abs(rx * nx + ry * ny)
@@ -345,6 +393,9 @@ class LaneMemoryCore:
             my = 0.5 * (start[1] + end[1])
 
             match = self._find_best_match(side, mx, my, self.cfg.match_dist_m, observed_ids)
+            if (match is not None and self.cfg.policy in STRUCTURE_POLICIES
+                    and not lines_agree(match.start, match.end, start, end)):
+                match = None
             if source == OBSERVED:
                 if match is not None:
                     match.start = start
@@ -391,6 +442,11 @@ class LaneMemoryCore:
                         last_seen_sec=float(now_sec),
                     )
                     self._segments[sid] = seg
+                    for did, old in list(self._doubtful.items()):
+                        if (old.side == side and lines_agree(old.start, old.end, start, end)
+                                and math.hypot(mx - old.midpoint[0], my - old.midpoint[1]) < self.cfg.match_dist_m):
+                            seg.seen_sec = max(seg.seen_sec, old.seen_sec)  # seen again
+                            del self._doubtful[did]
                     observed_ids.add(sid)
                     self._remove_shifted_duplicate(side, start, end, sid, observed_ids)
             else:
@@ -424,7 +480,7 @@ class LaneMemoryCore:
         if (self.cfg.enable_clear_view_delete
                 and visibility_fn is not None
                 and self.cfg.policy not in ('fixed', 'fixed_long', 'path_distance')):
-            for sid, seg in self._segments.items():
+            for sid, seg in [*self._segments.items(), *self._doubtful.items()]:
                 if sid in observed_ids:
                     continue
                 mx, my = seg.midpoint
@@ -441,19 +497,98 @@ class LaneMemoryCore:
         """Time a lane stays after it was last seen. Unknown or old influence counts as full influence."""
         cfg = self.cfg
         scaled = 1.0
-        if cfg.policy in ('influence_life', 'evidence_influence_life') and (now_sec - seg.influence_sec) <= cfg.life_influence_hold_sec:
+        if cfg.policy in ('influence_life', 'influence_block_life', 'evidence_influence_life') and (now_sec - seg.influence_sec) <= cfg.life_influence_hold_sec:
             scaled = min(1.0, seg.influence_peak / max(1e-9, cfg.life_influence_ref))
-        if cfg.policy in ('evidence_life', 'evidence_influence_life'):
+        if cfg.policy in STRUCTURE_POLICIES and not seg.fits:
+            return cfg.life_t_min_sec
+        if cfg.policy in EVIDENCE_POLICIES:
             span = cfg.life_t_max_sec - cfg.life_t_min_sec
             return cfg.life_t_min_sec + scaled * min(span, cfg.life_evidence_gain * seg.seen_sec)
         return cfg.life_t_min_sec + (cfg.life_t_max_sec - cfg.life_t_min_sec) * scaled * seg.existence_prob
 
+    def _update_fit(self) -> None:
+        """Mark the pieces that disagree with a better-supported line on the same side."""
+        segs = list(self._segments.values())
+        n = len(segs)
+        # A line is as well known as its longest-watched piece, so many short-lived pieces cannot outvote it.
+        weight = [s.seen_sec for s in segs]
+        support = list(weight)
+        rivals: List[List[int]] = [[] for _ in segs]
+        for i in range(n):
+            for j in range(i + 1, n):
+                a, b = segs[i], segs[j]
+                (ax, ay), (bx, by) = a.midpoint, b.midpoint
+                if a.side == b.side:
+                    if math.hypot(bx - ax, by - ay) > self.cfg.fit_range_m:
+                        continue
+                    if lines_agree(a.start, a.end, b.start, b.end):
+                        support[i] = max(support[i], weight[j])
+                        support[j] = max(support[j], weight[i])
+                    else:
+                        rivals[i].append(j)
+                        rivals[j].append(i)
+                    continue
+                # Opposite sides: pieces that face each other and are one lane width apart support each other.
+                t = math.atan2(a.end[1] - a.start[1], a.end[0] - a.start[0])
+                along = math.cos(t) * (bx - ax) + math.sin(t) * (by - ay)
+                width = abs(-math.sin(t) * (bx - ax) + math.cos(t) * (by - ay))
+                tb = math.atan2(b.end[1] - b.start[1], b.end[0] - b.start[0])
+                turn = abs((t - tb + 0.5 * math.pi) % math.pi - 0.5 * math.pi)
+                if abs(along) > 0.5 or turn > 0.26:
+                    continue
+                if min(a.seen_sec, b.seen_sec) >= 1.0 and a.fits and b.fits:
+                    self._lane_width = width if self._lane_width is None else 0.95 * self._lane_width + 0.05 * width
+                if self._lane_width is not None and abs(width - self._lane_width) <= self.cfg.fit_width_tol_m:
+                    support[i] = max(support[i], weight[j])
+                    support[j] = max(support[j], weight[i])
+        for i, s in enumerate(segs):
+            s.fits = all(support[i] >= self.cfg.fit_min_ratio * support[j] for j in rivals[i])
+
+    def _matters_now(self, seg: SegmentState, now_sec: float) -> bool:
+        """Would this doubtful lane change the steering if it were real?"""
+        if self.cfg.policy == 'structure_care':
+            return ((now_sec - seg.influence_sec) <= self.cfg.life_influence_hold_sec
+                    and seg.influence_peak >= self.cfg.care_influence_min)
+        if self._last_robot_pos is None:
+            return False
+        rx, ry = self._last_robot_pos
+        return point_to_segment_dist(rx, ry, seg.start[0], seg.start[1], seg.end[0], seg.end[1]) <= self.cfg.care_dist_m
+
+    def care_speed_limit(self) -> float:
+        """Speed limit in percent: slow while a doubtful lane is being checked."""
+        busy = any(s.check_since_sec is not None for s in self._doubtful.values())
+        return max(20.0, self.cfg.care_speed_pct) if busy else 100.0
+
+    def _update_doubtful(self, now_sec: float) -> None:
+        """Doubtful lanes are off the map. Slow down when one matters, then decide by evidence."""
+        for sid, seg in list(self._doubtful.items()):
+            if (seg.distance_since_seen_m > self.cfg.max_travel_dist_m
+                    or seg.existence_prob < self.cfg.min_existence_prob):
+                del self._doubtful[sid]  # left behind, or the camera looked and saw no line
+            elif seg.check_since_sec is None:
+                if self._matters_now(seg, now_sec):
+                    # Check the whole line at once. Runs to the end, because slowing shortens the MPPI look-ahead.
+                    for other in self._doubtful.values():
+                        if other.check_since_sec is None and other.side == seg.side and (
+                                other is seg or lines_agree(seg.start, seg.end, other.start, other.end)):
+                            other.check_since_sec = float(now_sec)
+            elif now_sec - seg.check_since_sec > self.cfg.care_hold_sec:
+                del self._doubtful[sid]
+                if seg.fits:  # no answer: trust a line that fits the road, ignore one that does not
+                    seg.check_since_sec = None
+                    seg.last_seen_sec = float(now_sec)
+                    self._segments[sid] = seg
+
     def update_influence(self, inf_now: Dict[int, float], inf_future: Dict[int, float],
-                         now_sec: Optional[float] = None) -> None:
-        for sid, seg in self._segments.items():
+                         now_sec: Optional[float] = None,
+                         inf_block: Optional[Dict[int, float]] = None) -> None:
+        by_block = inf_block is not None and self.cfg.policy in BLOCK_POLICIES
+        for sid, seg in [*self._segments.items(), *self._doubtful.items()]:
             if now_sec is not None and sid in inf_now:
                 # Highest influence over the last hold window, so the lifetime does not flicker.
                 value = max(0.0, float(inf_now[sid]), float(inf_future.get(sid, 0.0)))
+                if by_block:
+                    value = max(0.0, float(inf_block.get(sid, 0.0)))
                 if (value >= seg.influence_peak
                         or (now_sec - seg.influence_peak_sec) > self.cfg.life_influence_hold_sec):
                     seg.influence_peak = value
@@ -465,7 +600,7 @@ class LaneMemoryCore:
                 seg.influence_future = max(0.0, float(inf_future[sid]))
             d_eff = (
                 max(seg.influence_now, seg.influence_future)
-                if self.cfg.policy in ('prob_kl_future', 'influence_life', 'evidence_influence_life')
+                if self.cfg.policy in ('prob_kl_future', 'influence_life', 'influence_block_life', 'evidence_influence_life')
                 else seg.influence_now
             )
             seg.keep_value = seg.existence_prob * d_eff
@@ -518,6 +653,8 @@ class LaneMemoryCore:
 
     def prune(self, now_sec: float) -> None:
         pol = self.cfg.policy
+        if pol in STRUCTURE_POLICIES:
+            self._update_fit()
         if pol == 'fixed':
             dead = [
                 sid for sid, s in self._segments.items()
@@ -538,11 +675,16 @@ class LaneMemoryCore:
                 sid for sid, s in self._segments.items()
                 if (s.existence_prob < self.cfg.min_existence_prob
                     or s.distance_since_seen_m > self.cfg.max_travel_dist_m
-                    or (pol in ('influence_life', 'confidence_life', 'evidence_life', 'evidence_influence_life')
+                    or (pol in ('influence_life', 'influence_block_life', 'confidence_life') + EVIDENCE_POLICIES
                         and (now_sec - s.last_seen_sec) > self.lifetime_sec(s, now_sec)))
             ]
+        if pol in CARE_POLICIES:
+            for sid in dead:
+                if self._segments[sid].existence_prob >= self.cfg.min_existence_prob:
+                    self._doubtful[sid] = self._segments[sid]
+            self._update_doubtful(now_sec)
         for sid in dead:
-            del self._segments[sid]
+            self._segments.pop(sid, None)
 
         pre_kmax = len(self._segments)
         if pre_kmax > self.max_pre_kmax_count:
@@ -578,12 +720,13 @@ class LaneMemoryCore:
             if diff_n > 0:
                 self.dfut_vs_noinf_events += 1
 
-            if pol in ('prob_kl_now', 'prob_kl_future', 'influence_life', 'evidence_influence_life'):
+            if pol in ('prob_kl_now', 'prob_kl_future', 'influence_life', 'influence_block_life',
+                       'evidence_influence_life'):
                 ordered = sorted(
                     segs_list,
                     key=lambda s: (1 if self._is_nearby(s) else 0, s.keep_value, s.last_seen_sec),
                 )
-            elif pol in ('prob_no_influence', 'confidence_life', 'evidence_life'):
+            elif pol in ('prob_no_influence', 'confidence_life', 'evidence_life') + STRUCTURE_POLICIES:
                 ordered = ord_noinf
             else:
                 ordered = sorted(

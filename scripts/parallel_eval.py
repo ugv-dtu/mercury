@@ -76,6 +76,7 @@ def main():
     ap.add_argument('--ablation', default='none')
     ap.add_argument('--random-suite', action='store_true')
     ap.add_argument('--trap-suite', action='store_true')
+    ap.add_argument('--mix-suite', action='store_true')
     ap.add_argument('--slots', type=int, default=6)
     ap.add_argument('--base-slot', type=int, default=1)
     ap.add_argument('--gpus', default='nvidia,dri', help='GPUs to share the slots between (dri = Intel/AMD)')
@@ -84,7 +85,7 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     jobs = []
     for s in seeds(a.seeds):
-        for sc in (['R'] if a.random_suite else ['H'] if a.trap_suite else a.scenarios.split(',')):
+        for sc in (['R'] if a.random_suite else ['M'] if a.mix_suite else ['H'] if a.trap_suite else a.scenarios.split(',')):
             block = [dict(rmw=m, policy=p, scenario=sc, seed=s, ablation=b)
                      for m in a.rmw.split(',') for p in a.policies.split(',') for b in a.ablation.split(',')]
             random.Random(f'{s}{sc}').shuffle(block)  # balanced: every variant of a case runs close together
@@ -136,7 +137,7 @@ def main():
             gpu = gpus[slot % len(gpus)]
             (d / 'gpu').write_text(gpu)
             rel = os.path.relpath(d.resolve(), REPO)
-            what = ['--random-suite'] if a.random_suite else ['--trap-suite'] if a.trap_suite else ['--scenarios', j['scenario']]
+            what = ['--random-suite'] if a.random_suite else ['--mix-suite'] if a.mix_suite else ['--trap-suite'] if a.trap_suite else ['--scenarios', j['scenario']]
             p = subprocess.Popen(
                 ['docker/sim.sh', 'run', 'bash', '-c', INNER, '_', rel, '--policies', j['policy'], *what,
                  '--seeds', str(j['seed']), '--ablation', j['ablation']],
